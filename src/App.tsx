@@ -1,28 +1,54 @@
-import React, { useState, useEffect } from "react";
-import { 
-  Shield, Key, Lock, Moon, Sun, HelpCircle, ChevronLeft, ArrowRight, UserPlus, Smartphone, CheckCircle, Award
-} from "lucide-react";
+import React, { useState, useEffect, useCallback } from "react";
+import { Shield, Key, Lock, Moon, Sun, ArrowRight, UserPlus, CheckCircle } from "lucide-react";
 import { PublicHome } from "./components/PublicHome";
 import { PostDetail } from "./components/PostDetail";
 import { PanelDashboard } from "./components/PanelDashboard";
 import { StudentPanel } from "./components/StudentPanel";
 import { Chatbot } from "./components/Chatbot";
 import { IUser, ICourse, IPost, ISiteSettings } from "./types";
+import { parseJsonResponse } from "./utils/safety";
+
+const BASE_CANONICAL_ORIGIN = "https://dentalfy.ir";
+const THEME_STORAGE_KEY = "dentalfy_theme";
+
+function upsertHeadMeta(selector: string, attrs: Record<string, string>) {
+  let el = document.head.querySelector(selector) as HTMLElement | null;
+  if (!el) {
+    el = document.createElement(selector.startsWith("link") ? "link" : "meta");
+    Object.entries(attrs).forEach(([k, v]) => {
+      if (k !== "content" && k !== "href") el!.setAttribute(k, v);
+    });
+    document.head.appendChild(el);
+  }
+  Object.entries(attrs).forEach(([k, v]) => el!.setAttribute(k, v));
+}
 
 export default function App() {
-  // Navigation Routing States
   const [activeView, setActiveView] = useState<"home" | "post" | "panel">("home");
-  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [selectedCourseRouteId, setSelectedCourseRouteId] = useState<string | null>(null);
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === "dark";
+    } catch {
+      return false;
+    }
+  });
+
   useEffect(() => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDarkMode ? "dark" : "light");
+    } catch {
+      // ignore storage quota errors
+    }
     if (isDarkMode) {
-      document.documentElement.classList.add('dark');
+      document.documentElement.classList.add("dark");
     } else {
-      document.documentElement.classList.remove('dark');
+      document.documentElement.classList.remove("dark");
     }
   }, [isDarkMode]);
 
-  
-  // Data States
+  const toggleDarkMode = useCallback(() => setIsDarkMode((prev) => !prev), []);
+
   const [settings, setSettings] = useState<ISiteSettings>({
     siteName: "dentalfy",
     heroText: "آکادمی آموزش تخصصی دندانپزشکی",
@@ -30,13 +56,13 @@ export default function App() {
     adminEmail: "dentalfyweb@gmail.com",
     contactPhone: "",
     address: "",
-    footerText: "پلتفرمی تحت وب برای یکپارچه‌سازی فرآیندهای آموزشی رفرنس دندانپزشکی و دسترسی به محتوای بالینی بازنگری‌شده.",
+    footerText:
+      "پلتفرمی تحت وب برای یکپارچه‌سازی فرآیندهای آموزشی رفرنس دندانپزشکی و دسترسی به محتوای بالینی بازنگری‌شده.",
     colorTheme: {
       primary: "#14b8a6",
       secondary: "#0d9488",
       clinicalBlue: "#0284c7"
     },
-    adminRecoveryCode: "rmo-recover-2026",
     stats: {
       coursesCount: 0,
       postsCount: 0,
@@ -53,21 +79,28 @@ export default function App() {
   const [loginPassword, setLoginPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  // Forgot password States
+  // Forgot & Reset Password States
   const [forgotPasswordEmail, setForgotPasswordEmail] = useState("");
+  const [forgotMode, setForgotMode] = useState<"email" | "admin_request">("email");
   const [showForgotForm, setShowForgotForm] = useState(false);
   const [forgotMessage, setForgotMessage] = useState<string | null>(null);
   const [forgotError, setForgotError] = useState<string | null>(null);
 
-  // Loading States
-  const [isLoading, setIsLoading] = useState(true);
+  const [resetTokenFromUrl, setResetTokenFromUrl] = useState<string | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState("");
+  const [resetConfirmPassword, setResetConfirmPassword] = useState("");
+  const [resetStatusMsg, setResetStatusMsg] = useState<string | null>(null);
+  const [resetStatusError, setResetStatusError] = useState<string | null>(null);
 
-  // Student Portal Toggle States
-  const [isStudentMode, setIsStudentMode] = useState(false); // True for Student, False for Author/Admin
+  const [isLoading, setIsLoading] = useState(true);
+  const [dbError, setDbError] = useState<string | null>(null);
+
+  // Portal Toggle & Registration States
+  const [isStudentMode, setIsStudentMode] = useState(false);
   const [isRegisterMode, setIsRegisterMode] = useState(false);
   const [registerRole, setRegisterRole] = useState<"student" | "author">("student");
-  
-  // Student Register form states
+  const [registerSuccessMsg, setRegisterSuccessMsg] = useState<string | null>(null);
+
   const [studentName, setStudentName] = useState("");
   const [studentEmail, setStudentEmail] = useState("");
   const [studentPassword, setStudentPassword] = useState("");
@@ -79,114 +112,313 @@ export default function App() {
   const [otpError, setOtpError] = useState<string | null>(null);
   const [sendingOtp, setSendingOtp] = useState(false);
 
-  // Fetch initial configs, courses, and published posts
-  const fetchInitialData = async () => {
-    try {
-      setIsLoading(true);
-      // Fetch platform settings & stats
-      const initRes = await fetch("/api/init");
-      if (initRes.ok) {
-        const initData = await initRes.json();
-        if (initData.settings) {
-          setSettings(initData.settings);
+  const syncRouteFromLocation = useCallback(async (loadedPosts: IPost[], loadedCourses: ICourse[]) => {
+    const pathname = window.location.pathname || "/";
+    const searchParams = new URLSearchParams(window.location.search);
+    const rToken = searchParams.get("resetToken");
+
+    if (rToken) {
+      setResetTokenFromUrl(rToken);
+      setActiveView("panel");
+      return;
+    }
+
+    if (pathname.startsWith("/panel")) {
+      setActiveView("panel");
+      return;
+    }
+
+    if (pathname.startsWith("/blog/")) {
+      const slugOrId = decodeURIComponent(pathname.replace(/^\/blog\//, "").replace(/\/$/, ""));
+      if (slugOrId) {
+        const matched = loadedPosts.find((p) => p.slug === slugOrId || p._id === slugOrId);
+        if (matched) {
+          setSelectedPost(matched);
+          setActiveView("post");
+          return;
+        }
+        try {
+          const res = await fetch(`/api/posts/${encodeURIComponent(slugOrId)}`, { credentials: "include" });
+          const fetched = await parseJsonResponse<IPost>(res);
+          if (fetched && fetched._id) {
+            setSelectedPost(fetched);
+            setActiveView("post");
+            return;
+          }
+        } catch {
+          // fallback home
         }
       }
+    }
 
-      // Fetch active courses
-      const coursesRes = await fetch("/api/courses");
-      if (coursesRes.ok) {
-        const coursesData = await coursesRes.json();
-        setCourses(coursesData);
+    if (pathname.startsWith("/courses/")) {
+      const cId = decodeURIComponent(pathname.replace(/^\/courses\//, "").replace(/\/$/, ""));
+      if (cId && loadedCourses.some((c) => c._id === cId)) {
+        setSelectedCourseRouteId(cId);
+      }
+      setActiveView("home");
+      return;
+    }
+
+    setSelectedPost(null);
+    setSelectedCourseRouteId(null);
+    setActiveView("home");
+  }, []);
+
+  const fetchInitialData = useCallback(async () => {
+    try {
+      setIsLoading(true);
+      setDbError(null);
+
+      const [initRes, coursesRes, postsRes, meRes] = await Promise.all([
+        fetch("/api/init", { credentials: "include" }),
+        fetch("/api/courses", { credentials: "include" }),
+        fetch("/api/posts", { credentials: "include" }),
+        fetch("/api/auth/me", { credentials: "include" })
+      ]);
+
+      const isHtmlWarmup = [initRes, coursesRes, postsRes].some((r) => {
+        const ct = (r.headers.get("content-type") || "").toLowerCase();
+        return r.ok && !ct.includes("application/json");
+      });
+
+      if (initRes.status === 503 || coursesRes.status === 503 || isHtmlWarmup) {
+        setDbError("سرویس سرور یا پایگاه داده در حال راه‌اندازی است یا در دسترس نیست. لطفاً چند ثانیه بعد مجدداً تلاش کنید.");
       }
 
-      // Fetch published posts
-      const postsRes = await fetch("/api/posts");
-      if (postsRes.ok) {
-        const postsData = await postsRes.json();
-        setPosts(postsData);
-      }
+      const initData = await parseJsonResponse<{ settings?: ISiteSettings }>(initRes);
+      if (initData?.settings) setSettings(initData.settings);
+
+      const coursesData = await parseJsonResponse<ICourse[]>(coursesRes);
+      const loadedCourses: ICourse[] = Array.isArray(coursesData) ? coursesData : [];
+      if (coursesData) setCourses(loadedCourses);
+
+      const postsData = await parseJsonResponse<IPost[]>(postsRes);
+      const loadedPosts: IPost[] = Array.isArray(postsData) ? postsData : [];
+      if (postsData) setPosts(loadedPosts);
+
+      const meData = await parseJsonResponse<{ user?: IUser }>(meRes);
+      setCurrentUser(meData?.user || null);
+
+      await syncRouteFromLocation(loadedPosts, loadedCourses);
     } catch (err) {
       console.error("Error loading dentalfy initial data:", err);
+      setDbError("خطا در بارگذاری اطلاعات اولیه پلتفرم.");
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [syncRouteFromLocation]);
 
-  // Check existing session from localStorage on mount
   useEffect(() => {
     fetchInitialData();
-    const storedSession = localStorage.getItem("dentalfy_session");
-    if (storedSession) {
-      try {
-        const userObj = JSON.parse(storedSession);
-        setCurrentUser(userObj);
-      } catch (err) {
-        localStorage.removeItem("dentalfy_session");
-      }
-    }
-  }, []);
+  }, [fetchInitialData]);
 
-  // Handle Login Authentication
+  useEffect(() => {
+    const onPopState = () => {
+      syncRouteFromLocation(posts, courses);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [posts, courses, syncRouteFromLocation]);
+
+  const navigatePath = (nextPath: string) => {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, "", nextPath);
+    }
+  };
+
+  useEffect(() => {
+    let title = "آکادمی دنتالفای | Dentalfy Academy";
+    let description = "مرجع تخصصی آموزش دندانپزشکی، ترمیمی، ادهزیو و جراحی در آکادمی دنتالفای";
+    let canonical = `${BASE_CANONICAL_ORIGIN}/`;
+    let ogType = "website";
+    let ogImage = `${BASE_CANONICAL_ORIGIN}/logo.png`;
+    let pageJsonLd: Record<string, any> | null = null;
+
+    if (activeView === "post" && selectedPost) {
+      title = `${selectedPost.seoTitle || selectedPost.title} | آکادمی دنتالفای`;
+      description = selectedPost.seoDescription || selectedPost.summary || description;
+      const slugOrId = selectedPost.slug || selectedPost._id;
+      canonical = `${BASE_CANONICAL_ORIGIN}/blog/${encodeURIComponent(slugOrId)}`;
+      ogType = "article";
+      if (selectedPost.coverImage && selectedPost.coverImage.startsWith("http")) {
+        ogImage = selectedPost.coverImage;
+      }
+      const authorName = typeof selectedPost.author === "object" ? selectedPost.author?.name : "Dentalfy Faculty";
+      pageJsonLd = {
+        "@context": "https://schema.org",
+        "@type": "Article",
+        headline: selectedPost.title,
+        description,
+        image: ogImage,
+        datePublished: selectedPost.createdAt,
+        dateModified: selectedPost.updatedAt || selectedPost.createdAt,
+        author: { "@type": "Person", name: authorName },
+        publisher: {
+          "@type": "Organization",
+          name: "آکادمی دنتالفای",
+          logo: { "@type": "ImageObject", url: `${BASE_CANONICAL_ORIGIN}/logo.png` }
+        },
+        mainEntityOfPage: canonical
+      };
+    } else if (activeView === "home" && selectedCourseRouteId) {
+      const courseObj = courses.find((c) => c._id === selectedCourseRouteId);
+      if (courseObj) {
+        title = `${courseObj.title} | دروس تخصصی آکادمی دنتالفای`;
+        description = courseObj.description || description;
+        canonical = `${BASE_CANONICAL_ORIGIN}/courses/${encodeURIComponent(courseObj._id)}`;
+        pageJsonLd = {
+          "@context": "https://schema.org",
+          "@type": "Course",
+          name: courseObj.title,
+          description,
+          provider: { "@type": "Organization", name: "آکادمی دنتالفای", sameAs: BASE_CANONICAL_ORIGIN }
+        };
+      }
+    } else if (activeView === "panel") {
+      title = "پنل کاربری و آموزشی | آکادمی دنتالفای";
+      canonical = `${BASE_CANONICAL_ORIGIN}/panel`;
+    }
+
+    document.title = title;
+    upsertHeadMeta('meta[name="description"]', { name: "description", content: description });
+    upsertHeadMeta('link[rel="canonical"]', { rel: "canonical", href: canonical });
+    upsertHeadMeta('meta[property="og:type"]', { property: "og:type", content: ogType });
+    upsertHeadMeta('meta[property="og:url"]', { property: "og:url", content: canonical });
+    upsertHeadMeta('meta[property="og:title"]', { property: "og:title", content: title });
+    upsertHeadMeta('meta[property="og:description"]', { property: "og:description", content: description });
+    upsertHeadMeta('meta[property="og:image"]', { property: "og:image", content: ogImage });
+    upsertHeadMeta('meta[name="twitter:title"]', { name: "twitter:title", content: title });
+    upsertHeadMeta('meta[name="twitter:description"]', { name: "twitter:description", content: description });
+    upsertHeadMeta('meta[name="twitter:image"]', { name: "twitter:image", content: ogImage });
+
+    const existingDynLd = document.getElementById("dentalfy-dynamic-jsonld");
+    if (existingDynLd) existingDynLd.remove();
+    if (pageJsonLd) {
+      const script = document.createElement("script");
+      script.id = "dentalfy-dynamic-jsonld";
+      script.type = "application/ld+json";
+      script.textContent = JSON.stringify(pageJsonLd);
+      document.head.appendChild(script);
+    }
+  }, [activeView, selectedPost, selectedCourseRouteId, courses]);
+
+  const handleOpenPost = async (post: IPost) => {
+    setSelectedPost(post);
+    setActiveView("post");
+    const slugOrId = post.slug || post._id;
+    navigatePath(`/blog/${encodeURIComponent(slugOrId)}`);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    try {
+      const res = await fetch(`/api/posts/${encodeURIComponent(slugOrId)}`, { credentials: "include" });
+      const updated = await parseJsonResponse<IPost>(res);
+      if (res.ok && updated?._id) setSelectedPost(updated);
+    } catch {
+      // keep preview object
+    }
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     if (!loginEmail || !loginPassword) {
-      setLoginError("پر کردن تمامی فیلدها الزامی است");
+      setLoginError("پر کردن تمامی فیلدها الزامی است.");
       return;
     }
 
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+        body: JSON.stringify({ email: loginEmail, password: loginPassword })
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const data = await parseJsonResponse<{ success?: boolean; user?: IUser; error?: string }>(res);
+      if (res.ok && data?.success && data.user) {
         setCurrentUser(data.user);
-        localStorage.setItem("dentalfy_session", JSON.stringify(data.user));
         setLoginEmail("");
         setLoginPassword("");
       } else {
-        setLoginError(data.error || "خطا در تأیید هویت کاربری");
+        setLoginError(data?.error || "خطا در تأیید هویت کاربری");
       }
-    } catch (err) {
+    } catch {
       setLoginError("خطا در برقراری ارتباط با سرور");
     }
   };
 
-  // Author Forgot Password Reset request
   const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setForgotError(null);
     setForgotMessage(null);
     if (!forgotPasswordEmail) return;
 
+    const endpoint = forgotMode === "email" ? "/api/auth/forgot-password" : "/api/auth/reset-request";
+
     try {
-      const res = await fetch("/api/auth/reset-request", {
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: forgotPasswordEmail }),
+        body: JSON.stringify({ email: forgotPasswordEmail })
       });
-      const data = await res.json();
+      const data = await parseJsonResponse<{ message?: string; error?: string }>(res);
       if (res.ok) {
-        setForgotMessage("درخواست بازیابی رمز با موفقیت برای مدیریت ارسال شد. لطفاً منتظر تأیید بمانید.");
+        setForgotMessage(
+          data?.message ||
+            (forgotMode === "email"
+              ? "در صورت ثبت این ایمیل، لینک بازیابی رمز عبور ارسال خواهد شد."
+              : "درخواست بازیابی رمز عبور برای مدیر ثبت شد.")
+        );
         setForgotPasswordEmail("");
       } else {
-        setForgotError(data.error || "آدرس ایمیل یافت نشد");
+        setForgotError(data?.error || "خطا در ثبت درخواست بازیابی");
       }
-    } catch (err) {
+    } catch {
       setForgotError("خطا در برقراری ارتباط با سرور");
     }
   };
 
-  // Send OTP Email Action
+  const handleCompletePasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetStatusError(null);
+    setResetStatusMsg(null);
+    if (!resetTokenFromUrl) return;
+    if (resetNewPassword.length < 8) {
+      setResetStatusError("رمز عبور جدید باید حداقل ۸ کاراکتر باشد.");
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetStatusError("رمز عبور و تکرار آن مطابقت ندارند.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: resetTokenFromUrl, newPassword: resetNewPassword })
+      });
+      const data = await parseJsonResponse<{ success?: boolean; error?: string }>(res);
+      if (res.ok && data?.success) {
+        setResetStatusMsg("رمز عبور با موفقیت تغییر یافت. اکنون می‌توانید وارد شوید.");
+        setResetNewPassword("");
+        setResetConfirmPassword("");
+        setTimeout(() => {
+          setResetTokenFromUrl(null);
+          window.history.replaceState({}, "", "/panel");
+        }, 2000);
+      } else {
+        setResetStatusError(data?.error || "توکن نامعتبر یا منقضی شده است.");
+      }
+    } catch {
+      setResetStatusError("خطا در برقراری ارتباط با سرور");
+    }
+  };
+
   const handleSendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setOtpError(null);
     setSimulatedOtpCode(null);
     if (!studentEmail) {
-      setOtpError("آدرس ایمیل الزامی است");
+      setOtpError("آدرس ایمیل الزامی است.");
       return;
     }
     setSendingOtp(true);
@@ -196,28 +428,26 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: studentEmail })
       });
-      const data = await res.json();
+      const data = await parseJsonResponse<{ code?: string; error?: string }>(res);
       if (res.ok) {
         setIsOtpSent(true);
-        if (data.code) {
-          setSimulatedOtpCode(data.code);
-        }
+        if (data?.code) setSimulatedOtpCode(data.code);
       } else {
-        setOtpError(data.error || "خطا در ارسال ایمیل تایید");
+        setOtpError(data?.error || "خطا در ارسال ایمیل تایید");
       }
-    } catch (err) {
+    } catch {
       setOtpError("خطا در ارتباط با سرور");
     } finally {
       setSendingOtp(false);
     }
   };
 
-  // Register Student Action
   const handleRegisterStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setOtpError(null);
+    setRegisterSuccessMsg(null);
     if (!studentName || !studentEmail || !studentPassword || !studentPhone || !studentOtpCode || !studentGender) {
-      setOtpError("پر کردن تمامی فیلدهای الزامی است");
+      setOtpError("پر کردن تمامی فیلدهای الزامی است.");
       return;
     }
 
@@ -225,6 +455,7 @@ export default function App() {
       const url = registerRole === "author" ? "/api/auth/register-author" : "/api/auth/register-student";
       const res = await fetch(url, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: studentName,
@@ -236,18 +467,19 @@ export default function App() {
           bio: registerRole === "author" ? "درخواست حساب کاربری هیئت علمی" : undefined
         })
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const data = await parseJsonResponse<{ success?: boolean; user?: IUser; message?: string; error?: string }>(res);
+      if (res.ok && data?.success) {
         if (registerRole === "author") {
           setOtpError(null);
-          alert(data.message || "درخواست شما با موفقیت ثبت شد.");
+          setRegisterSuccessMsg(
+            data.message || "درخواست عضویت هیئت علمی شما ثبت شد و پس از تایید مدیریت فعال می‌گردد."
+          );
           setIsOtpSent(false);
           setSimulatedOtpCode(null);
+          setStudentOtpCode("");
           return;
         }
-        setCurrentUser(data.user);
-        localStorage.setItem("dentalfy_session", JSON.stringify(data.user));
-        // Clear form
+        if (data.user) setCurrentUser(data.user);
         setStudentName("");
         setStudentEmail("");
         setStudentPassword("");
@@ -256,83 +488,126 @@ export default function App() {
         setIsOtpSent(false);
         setSimulatedOtpCode(null);
       } else {
-        setOtpError(data.error || `خطا در ${registerRole === 'author' ? 'ثبت نام نویسنده' : 'ثبت نام دانشجو'}`);
+        setOtpError(data?.error || `خطا در ${registerRole === "author" ? "ثبت نام نویسنده" : "ثبت نام دانشجو"}`);
       }
-    } catch (err) {
+    } catch {
       setOtpError("خطا در ثبت نام. لطفاً مجدداً بررسی کنید.");
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "include"
+      });
+    } catch {
+      // ignore network error on logout
+    }
     setCurrentUser(null);
-    localStorage.removeItem("dentalfy_session");
     setActiveView("home");
+    navigatePath("/");
   };
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex flex-col font-sans p-8 md:p-12 lg:p-20 space-y-12 animate-pulse" dir="rtl">
-        {/* Skeleton Sidebar & Header */}
-        <div className="flex justify-between items-center">
-          <div className="h-8 w-40 bg-slate-200 dark:bg-slate-800 rounded-2xl"></div>
-          <div className="flex gap-4">
-            <div className="h-10 w-10 bg-slate-200 dark:bg-slate-800 rounded-full"></div>
-            <div className="h-10 w-10 bg-slate-200 dark:bg-slate-800 rounded-full"></div>
-          </div>
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 p-6 md:p-12 space-y-8 animate-pulse" dir="rtl">
+        <div className="max-w-7xl mx-auto flex justify-between items-center">
+          <div className="h-9 w-40 bg-slate-200 dark:bg-slate-800 rounded-lg" />
+          <div className="h-9 w-28 bg-slate-200 dark:bg-slate-800 rounded-lg" />
         </div>
-
-        {/* Skeleton Hero */}
-        <div className="space-y-4">
-          <div className="h-16 w-3/4 bg-slate-200 dark:bg-slate-800 rounded-[2rem]"></div>
-          <div className="h-6 w-1/2 bg-slate-100 dark:bg-slate-800/50 rounded-xl"></div>
+        <div className="max-w-7xl mx-auto space-y-4">
+          <div className="h-12 w-2/3 bg-slate-200 dark:bg-slate-800 rounded-xl" />
+          <div className="h-5 w-1/2 bg-slate-200 dark:bg-slate-800 rounded-lg" />
         </div>
-
-        {/* Skeleton Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+        <div className="max-w-7xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-6">
           {[1, 2, 3].map((i) => (
-            <div key={i} className="h-96 bg-white dark:bg-slate-800 rounded-[2.5rem] border border-slate-100 dark:border-slate-700 shadow-sm overflow-hidden p-6 space-y-6">
-              <div className="h-40 bg-slate-50 dark:bg-slate-900/50 rounded-2xl"></div>
-              <div className="space-y-3">
-                <div className="h-6 w-3/4 bg-slate-100 dark:bg-slate-900/50 rounded-lg"></div>
-                <div className="h-4 w-full bg-slate-50 dark:bg-slate-900/30 rounded-lg"></div>
-                <div className="h-4 w-2/3 bg-slate-50 dark:bg-slate-900/30 rounded-lg"></div>
-              </div>
-              <div className="h-10 w-full bg-slate-100 dark:bg-slate-900/50 rounded-xl mt-auto"></div>
+            <div
+              key={i}
+              className="h-72 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4"
+            >
+              <div className="h-32 bg-slate-100 dark:bg-slate-800 rounded-lg" />
+              <div className="h-5 w-3/4 bg-slate-100 dark:bg-slate-800 rounded" />
+              <div className="h-4 w-full bg-slate-100 dark:bg-slate-800 rounded" />
             </div>
           ))}
-        </div>
-        
-        <div className="fixed bottom-12 left-1/2 -translate-x-1/2 text-center">
-          <p className="text-[11px] font-black text-slate-400 uppercase tracking-[0.2em] animate-bounce">Dentalfy secure loading...</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-sans selection:bg-indigo-100 selection:text-indigo-900">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-sans selection:bg-teal-100 selection:text-teal-900">
+      {dbError && (
+        <div className="bg-rose-600 text-white text-xs font-bold text-center py-2.5 px-4" dir="rtl">
+          {dbError}
+        </div>
+      )}
+
       {activeView === "home" && (
-        <PublicHome 
+        <PublicHome
           settings={settings}
           courses={courses}
           posts={posts}
-          onSelectPost={(post) => {
-            setSelectedPost(post);
-            setActiveView("post");
+          currentUser={currentUser}
+          initialCourseId={selectedCourseRouteId}
+          isDarkMode={isDarkMode}
+          onToggleDarkMode={toggleDarkMode}
+          onSelectCourse={(course) => {
+            if (course) {
+              setSelectedCourseRouteId(course._id);
+              navigatePath(`/courses/${encodeURIComponent(course._id)}`);
+            } else {
+              setSelectedCourseRouteId(null);
+              navigatePath("/");
+            }
           }}
-          onGoToPanel={() => setActiveView("panel")}
-          onRegisterAuthor={() => { setIsStudentMode(false); setIsRegisterMode(true); setRegisterRole("author"); setActiveView("panel"); }}
-          onStudentLogin={() => { setIsStudentMode(true); setIsRegisterMode(false); setActiveView("panel"); }}
-          onStudentRegister={() => { setIsStudentMode(true); setIsRegisterMode(true); setRegisterRole("student"); setActiveView("panel"); }}
+          onSelectPost={handleOpenPost}
+          onGoToPanel={() => {
+            setActiveView("panel");
+            navigatePath("/panel");
+          }}
+          onRegisterAuthor={() => {
+            setIsStudentMode(false);
+            setIsRegisterMode(true);
+            setRegisterRole("author");
+            setActiveView("panel");
+            navigatePath("/panel");
+          }}
+          onStudentLogin={() => {
+            setIsStudentMode(true);
+            setIsRegisterMode(false);
+            setActiveView("panel");
+            navigatePath("/panel");
+          }}
+          onStudentRegister={() => {
+            setIsStudentMode(true);
+            setIsRegisterMode(true);
+            setRegisterRole("student");
+            setActiveView("panel");
+            navigatePath("/panel");
+          }}
+          onRefreshData={fetchInitialData}
         />
       )}
 
       {activeView === "post" && selectedPost && (
-        <PostDetail 
+        <PostDetail
           post={selectedPost}
+          allPosts={posts}
+          isDarkMode={isDarkMode}
+          onToggleDarkMode={toggleDarkMode}
+          onSelectPost={handleOpenPost}
+          onSelectCourse={(cId) => {
+            setSelectedPost(null);
+            setSelectedCourseRouteId(cId);
+            setActiveView("home");
+            navigatePath(`/courses/${encodeURIComponent(cId)}`);
+          }}
           onBack={() => {
             setSelectedPost(null);
             setActiveView("home");
+            navigatePath(selectedCourseRouteId ? `/courses/${encodeURIComponent(selectedCourseRouteId)}` : "/");
           }}
         />
       )}
@@ -340,538 +615,683 @@ export default function App() {
       {activeView === "panel" && (
         <>
           {currentUser ? (
-            /* Authorized panel view depending on role */
             currentUser.role === "student" ? (
-              <StudentPanel 
+              <StudentPanel
                 currentUser={currentUser}
                 settings={settings}
                 courses={courses}
                 posts={posts}
+                isDarkMode={isDarkMode}
+                onToggleDarkMode={toggleDarkMode}
+                onGoHome={() => {
+                  setActiveView("home");
+                  navigatePath("/");
+                }}
                 onLogout={handleLogout}
                 onRefreshData={fetchInitialData}
-                onUpdateCurrentUser={(updated) => setCurrentUser(prev => prev ? { ...prev, ...updated } : prev)}
+                onUpdateCurrentUser={(updated) => setCurrentUser((prev) => (prev ? { ...prev, ...updated } : prev))}
               />
             ) : (
-              <PanelDashboard 
+              <PanelDashboard
                 currentUser={currentUser}
                 settings={settings}
                 courses={courses}
                 posts={posts}
+                isDarkMode={isDarkMode}
+                onToggleDarkMode={toggleDarkMode}
+                onGoHome={() => {
+                  setActiveView("home");
+                  navigatePath("/");
+                }}
                 onLogout={handleLogout}
                 onRefreshData={fetchInitialData}
-                onUpdateCurrentUser={(updated) => setCurrentUser(prev => prev ? { ...prev, ...updated } : prev)}
+                onUpdateCurrentUser={(updated) => setCurrentUser((prev) => (prev ? { ...prev, ...updated } : prev))}
               />
             )
           ) : (
-            /* Login / Register Form view with custom roles toggles */
-            <div className="min-h-screen flex items-center justify-center px-4 py-12 bg-slate-50 dark:bg-slate-900 font-sans" dir="rtl">
-              <div className="max-w-md w-full bg-white dark:bg-slate-800 rounded-[2.5rem] border border-slate-100 dark:border-slate-700 shadow-2xl shadow-slate-200/20 dark:shadow-none overflow-hidden p-6 sm:p-10 space-y-8 transition-all">
-                
-                {/* Back button */}
+            <div className="min-h-screen flex items-center justify-center px-4 py-10 bg-slate-50 dark:bg-slate-950 font-sans" dir="rtl">
+              <div className="max-w-md w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden p-6 sm:p-8 space-y-6">
                 <div className="flex justify-between items-center">
-                  <button 
-                    onClick={() => setActiveView("home")}
-                    className="px-4 py-2 bg-slate-50 dark:bg-slate-900 hover:bg-slate-900 hover:text-white dark:hover:bg-white dark:hover:text-slate-900 text-slate-500 text-[10px] font-black rounded-xl transition-all flex items-center gap-2 cursor-pointer active:scale-95 group"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetTokenFromUrl(null);
+                      setActiveView("home");
+                      navigatePath("/");
+                    }}
+                    className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
-                    <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" /> بازگشت به سایت
+                    <ArrowRight className="w-4 h-4" /> بازگشت به سایت
                   </button>
 
-                  <span className="text-[9px] bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400 px-3 py-1 rounded-full font-black uppercase tracking-tighter">Secure Access Portal</span>
-                </div>
-
-                {/* Main Tab Segment Selector */}
-                <div className="grid grid-cols-2 bg-slate-50 dark:bg-slate-900/50 p-1.5 rounded-[1.5rem] border border-slate-100 dark:border-slate-700">
-                  <button 
-                    onClick={() => { setIsStudentMode(true); setIsRegisterMode(false); setRegisterRole("student"); setLoginError(null); }}
-                    className={`py-3 rounded-[1.25rem] text-[11px] font-black transition-all cursor-pointer ${isStudentMode ? "bg-white dark:bg-slate-800 text-indigo-600 shadow-lg shadow-indigo-600/5" : "text-slate-400 hover:text-slate-600 dark:text-slate-500"}`}
+                  <button
+                    type="button"
+                    onClick={toggleDarkMode}
+                    aria-label="تغییر تم"
+                    className="p-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-600 dark:text-slate-300 cursor-pointer"
                   >
-                    ورود دانشجویان
-                  </button>
-                  <button 
-                    onClick={() => { setIsStudentMode(false); setIsRegisterMode(false); setLoginError(null); }}
-                    className={`py-3 rounded-[1.25rem] text-[11px] font-black transition-all cursor-pointer ${!isStudentMode ? "bg-white dark:bg-slate-800 text-indigo-600 shadow-lg shadow-indigo-600/5" : "text-slate-400 hover:text-slate-600 dark:text-slate-500"}`}
-                  >
-                    پنل اساتید
+                    {isDarkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
                   </button>
                 </div>
 
-                {isStudentMode ? (
-                  /* STUDENT AUTHENTICATION FLOW */
-                  isRegisterMode ? (
-                    /* STUDENT EMAIL-OTP REGISTRATION FORM */
-                    <form onSubmit={handleRegisterStudentSubmit} className="space-y-6">
-                      <div className="text-center space-y-2">
-                        <div className="w-14 h-14 bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
-                          <UserPlus className="w-7 h-7" />
+                {resetTokenFromUrl ? (
+                  <form onSubmit={handleCompletePasswordReset} className="space-y-5">
+                    <div className="text-center space-y-1.5">
+                      <div className="w-12 h-12 bg-teal-50 dark:bg-teal-950 text-teal-600 dark:text-teal-400 rounded-xl flex items-center justify-center mx-auto">
+                        <Lock className="w-6 h-6" />
+                      </div>
+                      <h3 className="font-black text-lg text-slate-900 dark:text-white">تعیین رمز عبور جدید</h3>
+                      <p className="text-xs text-slate-500">لطفاً رمز عبور جدید (حداقل ۸ کاراکتر) را وارد نمایید</p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-600 dark:text-slate-300">رمز عبور جدید</label>
+                      <input
+                        type="password"
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-600 dark:text-slate-300">تکرار رمز عبور جدید</label>
+                      <input
+                        type="password"
+                        value={resetConfirmPassword}
+                        onChange={(e) => setResetConfirmPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                        required
+                      />
+                    </div>
+
+                    {resetStatusMsg && (
+                      <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 rounded-xl font-bold text-xs text-center">
+                        {resetStatusMsg}
+                      </div>
+                    )}
+                    {resetStatusError && (
+                      <div className="p-3 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl font-bold text-xs text-center">
+                        {resetStatusError}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      className="w-full py-3 bg-teal-600 hover:bg-teal-700 text-white font-black rounded-xl text-xs sm:text-sm transition-colors cursor-pointer"
+                    >
+                      ذخیره رمز عبور جدید
+                    </button>
+                  </form>
+                ) : (
+                  <>
+                    {/* Segment Selector */}
+                    <div className="grid grid-cols-2 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsStudentMode(true);
+                          setIsRegisterMode(false);
+                          setShowForgotForm(false);
+                          setRegisterRole("student");
+                          setLoginError(null);
+                          setRegisterSuccessMsg(null);
+                        }}
+                        className={`py-2.5 rounded-lg text-xs font-black transition-colors cursor-pointer ${
+                          isStudentMode
+                            ? "bg-white dark:bg-slate-900 text-teal-600 dark:text-teal-400"
+                            : "text-slate-500 hover:text-slate-700 dark:text-slate-400"
+                        }`}
+                      >
+                        پورتال دانشجویان
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsStudentMode(false);
+                          setIsRegisterMode(false);
+                          setShowForgotForm(false);
+                          setLoginError(null);
+                          setRegisterSuccessMsg(null);
+                        }}
+                        className={`py-2.5 rounded-lg text-xs font-black transition-colors cursor-pointer ${
+                          !isStudentMode
+                            ? "bg-white dark:bg-slate-900 text-teal-600 dark:text-teal-400"
+                            : "text-slate-500 hover:text-slate-700 dark:text-slate-400"
+                        }`}
+                      >
+                        پنل اساتید و مدیریت
+                      </button>
+                    </div>
+
+                    {showForgotForm ? (
+                      <form onSubmit={handleForgotSubmit} className="space-y-5">
+                        <div className="text-center space-y-1.5">
+                          <div className="w-12 h-12 bg-teal-50 dark:bg-teal-950 text-teal-600 dark:text-teal-400 rounded-xl flex items-center justify-center mx-auto">
+                            <Lock className="w-6 h-6" />
+                          </div>
+                          <h3 className="font-black text-base text-slate-900 dark:text-white">بازیابی دسترسی حساب</h3>
+                          <p className="text-xs text-slate-500">انتخاب روش بازیابی رمز عبور</p>
                         </div>
-                        <h3 className="font-black text-lg text-slate-800 dark:text-white">{registerRole === 'author' ? 'درخواست عضویت علمی' : 'ثبت‌نام دانشجو جدید'}</h3>
-                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">Academic Registration • Email Verification Required</p>
-                      </div>
 
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">نام و نام خانوادگی پزشک</label>
-                        <input 
-                          type="text" 
-                          value={studentName}
-                          onChange={(e) => setStudentName(e.target.value)}
-                          placeholder="مثال: دکتر علیرضا رضایی" 
-                          className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                          required
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">جنسیت</label>
-                        <select
-                          value={studentGender}
-                          onChange={(e) => setStudentGender(e.target.value)}
-                          className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                          required
-                        >
-                          <option value="">انتخاب کنید</option>
-                          <option value="male">آقا</option>
-                          <option value="female">خانم</option>
-                        </select>
-                      </div>
+                        {!isStudentMode && (
+                          <div className="grid grid-cols-2 gap-2 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
+                            <button
+                              type="button"
+                              onClick={() => setForgotMode("email")}
+                              className={`py-2 rounded-lg text-[11px] font-bold cursor-pointer ${
+                                forgotMode === "email"
+                                  ? "bg-white dark:bg-slate-900 text-teal-600"
+                                  : "text-slate-500"
+                              }`}
+                            >
+                              لینک بازیابی ایمیلی
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setForgotMode("admin_request")}
+                              className={`py-2 rounded-lg text-[11px] font-bold cursor-pointer ${
+                                forgotMode === "admin_request"
+                                  ? "bg-white dark:bg-slate-900 text-teal-600"
+                                  : "text-slate-500"
+                              }`}
+                            >
+                              درخواست از مدیریت
+                            </button>
+                          </div>
+                        )}
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">شماره تماس</label>
-                          <input 
-                            type="tel" 
-                            value={studentPhone}
-                            onChange={(e) => setStudentPhone(e.target.value)}
-                            placeholder="09123456789" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-center font-black text-xs tracking-widest focus:outline-none focus:border-indigo-500 transition-all"
+                        <div className="space-y-1.5">
+                          <label className="text-xs font-bold text-slate-600 dark:text-slate-300">ایمیل ثبت‌نامی</label>
+                          <input
+                            type="email"
+                            value={forgotPasswordEmail}
+                            onChange={(e) => setForgotPasswordEmail(e.target.value)}
+                            placeholder="example@dentalfy.ir"
+                            className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-left focus:outline-none focus:border-teal-500"
                             dir="ltr"
                             required
                           />
                         </div>
 
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">رمز عبور</label>
-                          <input 
-                            type="password" 
-                            value={studentPassword}
-                            onChange={(e) => setStudentPassword(e.target.value)}
-                            placeholder="••••••••" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                            required
-                          />
-                        </div>
-                      </div>
+                        {forgotMessage && (
+                          <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 rounded-xl font-bold text-xs text-center leading-relaxed">
+                            {forgotMessage}
+                          </div>
+                        )}
+                        {forgotError && (
+                          <div className="p-3 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl font-bold text-xs text-center">
+                            {forgotError}
+                          </div>
+                        )}
 
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">آدرس ایمیل آکادمیک</label>
-                        <div className="flex gap-3">
-                          <input 
-                            type="email" 
-                            value={studentEmail}
-                            onChange={(e) => setStudentEmail(e.target.value)}
-                            placeholder="dr.example@gmail.com" 
-                            className="flex-1 px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black text-left focus:outline-none focus:border-indigo-500 transition-all"
-                            dir="ltr"
-                            disabled={isOtpSent}
-                            required
-                          />
-                          <button 
-                            type="button"
-                            onClick={handleSendOtp}
-                            disabled={sendingOtp || isOtpSent || !studentEmail}
-                            className="px-6 py-4 bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[10px] font-black rounded-2xl cursor-pointer whitespace-nowrap active:scale-95 transition-all disabled:opacity-50"
+                        <div className="space-y-2.5">
+                          <button
+                            type="submit"
+                            className="w-full py-3 bg-teal-600 hover:bg-teal-700 text-white font-black rounded-xl text-xs sm:text-sm transition-colors cursor-pointer"
                           >
-                            {sendingOtp ? "ارسال..." : isOtpSent ? "ارسال شد" : "دریافت کد"}
+                            {forgotMode === "email" || isStudentMode
+                              ? "ارسال لینک بازیابی به ایمیل"
+                              : "ثبت درخواست بازیابی برای مدیر"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowForgotForm(false);
+                              setForgotError(null);
+                              setForgotMessage(null);
+                            }}
+                            className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl text-xs transition-colors cursor-pointer"
+                          >
+                            بازگشت به فرم ورود
                           </button>
                         </div>
-                      </div>
-
-                      {isOtpSent && (
-                        <div className="space-y-4 animate-in fade-in slide-in-from-top-4 duration-500">
-                          <div className="p-4 bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-100 dark:border-indigo-800 rounded-2xl text-[10px] font-bold text-indigo-800 dark:text-indigo-300 text-center flex flex-col gap-2 leading-relaxed">
-                            <span className="flex items-center justify-center gap-2">
-                              <CheckCircle className="w-3 h-3" /> کد تایید با موفقیت ارسال گردید
-                            </span>
-                            {simulatedOtpCode && (
-                              <div className="mt-1 flex flex-col items-center gap-1 border-t border-indigo-100 dark:border-indigo-800 pt-2">
-                                <span className="text-[9px] text-slate-400">کد تایید شبیه‌سازی شده:</span>
-                                <span className="font-mono bg-white dark:bg-slate-800 px-3 py-1 rounded-lg text-sm text-indigo-600 font-black tracking-[0.3em]">{simulatedOtpCode}</span>
-                              </div>
-                            )}
+                      </form>
+                    ) : isStudentMode ? (
+                      isRegisterMode ? (
+                        <form onSubmit={handleRegisterStudentSubmit} className="space-y-4">
+                          <div className="text-center space-y-1">
+                            <div className="w-12 h-12 bg-teal-50 dark:bg-teal-950 text-teal-600 dark:text-teal-400 rounded-xl flex items-center justify-center mx-auto">
+                              <UserPlus className="w-6 h-6" />
+                            </div>
+                            <h3 className="font-black text-base text-slate-900 dark:text-white">ثبت‌نام دانشجوی جدید</h3>
+                            <p className="text-xs text-slate-500">تایید حساب با کد یک‌بارمصرف ایمیلی</p>
                           </div>
-                          
-                          <div className="space-y-2">
-                            <label className="text-[11px] font-black text-slate-500 mr-2 text-center block">کد تایید ۴ رقمی</label>
-                            <input 
-                              type="text" 
-                              value={studentOtpCode}
-                              onChange={(e) => setStudentOtpCode(e.target.value)}
-                              placeholder="0 0 0 0" 
-                              className="w-full px-5 py-5 bg-white dark:bg-slate-900 border-2 border-indigo-100 dark:border-indigo-800 rounded-[1.5rem] text-center font-black tracking-[1em] text-xl focus:outline-none focus:border-indigo-500 transition-all shadow-xl shadow-indigo-600/5"
-                              maxLength={4}
+
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">نام و نام خانوادگی</label>
+                            <input
+                              type="text"
+                              value={studentName}
+                              onChange={(e) => setStudentName(e.target.value)}
+                              placeholder="مثال: دکتر علیرضا رضایی"
+                              className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                              required
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">جنسیت</label>
+                            <select
+                              value={studentGender}
+                              onChange={(e) => setStudentGender(e.target.value)}
+                              className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                              required
+                            >
+                              <option value="">انتخاب کنید</option>
+                              <option value="male">آقا</option>
+                              <option value="female">خانم</option>
+                            </select>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-xs font-bold text-slate-600 dark:text-slate-300">شماره تماس</label>
+                              <input
+                                type="tel"
+                                value={studentPhone}
+                                onChange={(e) => setStudentPhone(e.target.value)}
+                                placeholder="09123456789"
+                                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-center text-xs font-mono focus:outline-none focus:border-teal-500"
+                                dir="ltr"
+                                required
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-xs font-bold text-slate-600 dark:text-slate-300">رمز عبور (حداقل ۸ کاراکتر)</label>
+                              <input
+                                type="password"
+                                value={studentPassword}
+                                onChange={(e) => setStudentPassword(e.target.value)}
+                                placeholder="••••••••"
+                                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                                required
+                              />
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">ایمیل</label>
+                            <div className="flex gap-2">
+                              <input
+                                type="email"
+                                value={studentEmail}
+                                onChange={(e) => setStudentEmail(e.target.value)}
+                                placeholder="dr.example@gmail.com"
+                                className="flex-1 px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-left focus:outline-none focus:border-teal-500"
+                                dir="ltr"
+                                disabled={isOtpSent}
+                                required
+                              />
+                              <button
+                                type="button"
+                                onClick={handleSendOtp}
+                                disabled={sendingOtp || isOtpSent || !studentEmail}
+                                className="px-4 py-2.5 bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold rounded-xl cursor-pointer whitespace-nowrap disabled:opacity-50"
+                              >
+                                {sendingOtp ? "ارسال..." : isOtpSent ? "ارسال شد" : "دریافت کد"}
+                              </button>
+                            </div>
+                          </div>
+
+                          {isOtpSent && (
+                            <div className="space-y-3">
+                              <div className="p-3 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 rounded-xl text-xs font-bold text-teal-800 dark:text-teal-300 text-center space-y-1">
+                                <span className="flex items-center justify-center gap-1.5">
+                                  <CheckCircle className="w-4 h-4" /> کد تایید ۶ رقمی ارسال شد
+                                </span>
+                                {simulatedOtpCode && (
+                                  <div className="pt-1 border-t border-teal-200/70 dark:border-teal-800 font-mono text-sm tracking-widest">
+                                    {simulatedOtpCode}
+                                  </div>
+                                )}
+                              </div>
+                              <input
+                                type="text"
+                                value={studentOtpCode}
+                                onChange={(e) => setStudentOtpCode(e.target.value)}
+                                placeholder="کد ۶ رقمی"
+                                dir="ltr"
+                                className="w-full px-4 py-3 bg-white dark:bg-slate-900 border-2 border-teal-200 dark:border-teal-800 rounded-xl text-center font-black tracking-[0.4em] text-base focus:outline-none focus:border-teal-500"
+                                maxLength={6}
+                                required
+                              />
+                            </div>
+                          )}
+
+                          {otpError && (
+                            <div className="p-3 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl font-bold text-xs text-center">
+                              {otpError}
+                            </div>
+                          )}
+                          {registerSuccessMsg && (
+                            <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 rounded-xl font-bold text-xs text-center">
+                              {registerSuccessMsg}
+                            </div>
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={!isOtpSent}
+                            className="w-full py-3 bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white font-black rounded-xl text-xs sm:text-sm transition-colors cursor-pointer"
+                          >
+                            تکمیل ثبت‌نام و ورود به آکادمی
+                          </button>
+
+                          <div className="text-center pt-3 border-t border-slate-100 dark:border-slate-800">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsRegisterMode(false);
+                                setOtpError(null);
+                              }}
+                              className="text-xs text-slate-500 hover:text-teal-600 font-bold cursor-pointer"
+                            >
+                              قبلاً عضو شده‌اید؟ بازگشت به فرم ورود
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <form onSubmit={handleLoginSubmit} className="space-y-5">
+                          <div className="text-center space-y-1">
+                            <div className="w-12 h-12 bg-teal-50 dark:bg-teal-950 text-teal-600 dark:text-teal-400 rounded-xl flex items-center justify-center mx-auto">
+                              <Shield className="w-6 h-6" />
+                            </div>
+                            <h3 className="font-black text-base text-slate-900 dark:text-white">ورود دانش‌پذیران</h3>
+                            <p className="text-xs text-slate-500">دسترسی به دوره‌ها، آزمون‌ها و سابقه مطالعه</p>
+                          </div>
+
+                          <div className="space-y-4">
+                            <div className="space-y-1">
+                              <label className="text-xs font-bold text-slate-600 dark:text-slate-300">ایمیل</label>
+                              <input
+                                type="email"
+                                value={loginEmail}
+                                onChange={(e) => setLoginEmail(e.target.value)}
+                                placeholder="student@dentalfy.ir"
+                                className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-left focus:outline-none focus:border-teal-500"
+                                dir="ltr"
+                                required
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-xs font-bold text-slate-600 dark:text-slate-300">رمز عبور</label>
+                              <input
+                                type="password"
+                                value={loginPassword}
+                                onChange={(e) => setLoginPassword(e.target.value)}
+                                placeholder="••••••••"
+                                className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                                required
+                              />
+                            </div>
+                          </div>
+
+                          {loginError && (
+                            <div className="p-3 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl font-bold text-xs text-center">
+                              {loginError}
+                            </div>
+                          )}
+
+                          <button
+                            type="submit"
+                            className="w-full py-3 bg-teal-600 hover:bg-teal-700 text-white font-black rounded-xl text-xs sm:text-sm transition-colors cursor-pointer"
+                          >
+                            ورود به پنل دانشجویی
+                          </button>
+
+                          <div className="flex justify-between items-center text-xs font-bold pt-3 border-t border-slate-100 dark:border-slate-800">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsRegisterMode(true);
+                                setRegisterRole("student");
+                                setLoginError(null);
+                              }}
+                              className="text-teal-600 hover:text-teal-700 cursor-pointer"
+                            >
+                              ثبت‌نام دانشجو جدید
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowForgotForm(true);
+                                setForgotMode("email");
+                                setLoginError(null);
+                              }}
+                              className="text-slate-500 hover:text-teal-600 cursor-pointer"
+                            >
+                              فراموشی رمز عبور؟
+                            </button>
+                          </div>
+                        </form>
+                      )
+                    ) : isRegisterMode ? (
+                      <form onSubmit={handleRegisterStudentSubmit} className="space-y-4">
+                        <div className="text-center space-y-1">
+                          <div className="w-12 h-12 bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 rounded-xl flex items-center justify-center mx-auto">
+                            <UserPlus className="w-6 h-6" />
+                          </div>
+                          <h3 className="font-black text-base text-slate-900 dark:text-white">درخواست همکاری علمی</h3>
+                          <p className="text-xs text-slate-500">عضویت اساتید، رزیدنت‌ها و نویسندگان تخصصی</p>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-xs font-bold text-slate-600 dark:text-slate-300">نام و نام خانوادگی</label>
+                          <input
+                            type="text"
+                            value={studentName}
+                            onChange={(e) => setStudentName(e.target.value)}
+                            placeholder="دکتر ..."
+                            className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                            required
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-xs font-bold text-slate-600 dark:text-slate-300">جنسیت</label>
+                          <select
+                            value={studentGender}
+                            onChange={(e) => setStudentGender(e.target.value)}
+                            className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                            required
+                          >
+                            <option value="">انتخاب کنید</option>
+                            <option value="male">آقا</option>
+                            <option value="female">خانم</option>
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">شماره تماس</label>
+                            <input
+                              type="tel"
+                              value={studentPhone}
+                              onChange={(e) => setStudentPhone(e.target.value)}
+                              placeholder="09123456789"
+                              className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-center text-xs font-mono focus:outline-none focus:border-teal-500"
+                              dir="ltr"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">رمز عبور (حداقل ۸ کاراکتر)</label>
+                            <input
+                              type="password"
+                              value={studentPassword}
+                              onChange={(e) => setStudentPassword(e.target.value)}
+                              placeholder="••••••••"
+                              className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
                               required
                             />
                           </div>
                         </div>
-                      )}
 
-                      {otpError && (
-                        <div className="p-4 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl font-black text-[10px] text-center animate-shake">
-                          {otpError}
+                        <div className="space-y-1">
+                          <label className="text-xs font-bold text-slate-600 dark:text-slate-300">ایمیل</label>
+                          <div className="flex gap-2">
+                            <input
+                              type="email"
+                              value={studentEmail}
+                              onChange={(e) => setStudentEmail(e.target.value)}
+                              placeholder="faculty@example.com"
+                              className="flex-1 px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-left focus:outline-none focus:border-teal-500"
+                              dir="ltr"
+                              disabled={isOtpSent}
+                              required
+                            />
+                            <button
+                              type="button"
+                              onClick={handleSendOtp}
+                              disabled={sendingOtp || isOtpSent || !studentEmail}
+                              className="px-4 py-2.5 bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold rounded-xl cursor-pointer whitespace-nowrap disabled:opacity-50"
+                            >
+                              {sendingOtp ? "ارسال..." : isOtpSent ? "ارسال شد" : "دریافت کد"}
+                            </button>
+                          </div>
                         </div>
-                      )}
 
-                      <button 
-                        type="submit"
-                        disabled={!isOtpSent}
-                        className="w-full py-5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-black rounded-[1.5rem] text-sm transition-all cursor-pointer shadow-xl shadow-indigo-600/20 active:scale-[0.98]"
-                      >
-                        تکمیل ثبت‌نام و ورود به آکادمی
-                      </button>
+                        {isOtpSent && (
+                          <div className="space-y-3">
+                            <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-bold text-emerald-700 dark:text-emerald-300 text-center">
+                              کد تایید ۶ رقمی ارسال شد
+                              {simulatedOtpCode && (
+                                <div className="mt-1 font-mono text-sm tracking-widest">{simulatedOtpCode}</div>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              value={studentOtpCode}
+                              onChange={(e) => setStudentOtpCode(e.target.value)}
+                              placeholder="کد ۶ رقمی"
+                              dir="ltr"
+                              className="w-full px-4 py-3 bg-white dark:bg-slate-900 border-2 border-emerald-200 dark:border-emerald-800 rounded-xl text-center font-black tracking-[0.4em] text-base focus:outline-none focus:border-emerald-500"
+                              maxLength={6}
+                              required
+                            />
+                          </div>
+                        )}
 
-                      <div className="text-center pt-4 border-t border-slate-50 dark:border-slate-800">
-                        <button 
-                          type="button" 
-                          onClick={() => { setIsRegisterMode(false); setOtpError(null); }}
-                          className="text-[11px] text-slate-400 hover:text-indigo-600 font-black transition-colors cursor-pointer"
+                        {otpError && (
+                          <div className="p-3 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl font-bold text-xs text-center">
+                            {otpError}
+                          </div>
+                        )}
+                        {registerSuccessMsg && (
+                          <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 rounded-xl font-bold text-xs text-center leading-relaxed">
+                            {registerSuccessMsg}
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={!isOtpSent}
+                          className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-black rounded-xl text-xs sm:text-sm transition-colors cursor-pointer"
                         >
-                          قبلاً عضو شده‌اید؟ بازگشت به فرم ورود
+                          ثبت درخواست عضویت هیئت علمی
                         </button>
-                      </div>
-                    </form>
 
-                  ) : (
-                    /* STUDENT EMAIL LOGIN FORM */
-                    <form onSubmit={handleLoginSubmit} className="space-y-8">
-                      <div className="text-center space-y-2">
-                        <div className="w-14 h-14 bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
-                          <Shield className="w-7 h-7" />
-                        </div>
-                        <h3 className="font-black text-lg text-slate-800 dark:text-white">ورود دانش‌پذیران</h3>
-                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">Student Portal • Clinical Education Access</p>
-                      </div>
-
-                      <div className="space-y-6">
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">پست الکترونیک (ایمیل)</label>
-                          <input 
-                            type="email" 
-                            value={loginEmail}
-                            onChange={(e) => setLoginEmail(e.target.value)}
-                            placeholder="dr.student@gmail.com" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black text-left focus:outline-none focus:border-indigo-500 transition-all"
-                            dir="ltr"
-                            required
-                          />
-                        </div>
-
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">رمز عبور امنیتی</label>
-                          <input 
-                            type="password" 
-                            value={loginPassword}
-                            onChange={(e) => setLoginPassword(e.target.value)}
-                            placeholder="••••••••" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                            required
-                          />
-                        </div>
-                      </div>
-
-                      {loginError && (
-                        <div className="p-4 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl font-black text-[10px] text-center">
-                          {loginError}
-                        </div>
-                      )}
-
-                      <button 
-                        type="submit"
-                        className="w-full py-5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-[1.5rem] text-sm transition-all cursor-pointer shadow-xl shadow-indigo-600/20 active:scale-[0.98]"
-                      >
-                        ورود امن به پنل دانشجویی
-                      </button>
-
-                      <div className="text-center pt-4 border-t border-slate-50 dark:border-slate-800">
-                        <button 
-                          type="button" 
-                          onClick={() => { setIsRegisterMode(true); setLoginError(null); }}
-                          className="text-[11px] text-slate-400 hover:text-indigo-600 font-black transition-colors cursor-pointer"
-                        >
-                          هنوز عضو نشده‌اید؟ ثبت‌نام پزشک جدید
-                        </button>
-                      </div>
-                    </form>
-                  )
-                ) : (
-                  /* FACULTY MEMBER AUTHENTICATION (AUTHOR/ADMIN) */
-                  isRegisterMode ? (
-                    /* AUTHOR REGISTER FORM */
-                    <form onSubmit={handleRegisterStudentSubmit} className="space-y-6">
-                      <div className="text-center space-y-2">
-                        <div className="w-14 h-14 bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
-                          <UserPlus className="w-7 h-7" />
-                        </div>
-                        <h3 className="font-black text-lg text-slate-800 dark:text-white">درخواست همکاری علمی</h3>
-                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">Faculty Application • Peer Review Required</p>
-                      </div>
-
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">نام و نام خانوادگی استاد</label>
-                        <input 
-                          type="text" 
-                          value={studentName}
-                          onChange={(e) => setStudentName(e.target.value)}
-                          placeholder="دکتر ..." 
-                          className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                          required
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">جنسیت</label>
-                        <select
-                          value={studentGender}
-                          onChange={(e) => setStudentGender(e.target.value)}
-                          className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                          required
-                        >
-                          <option value="">انتخاب کنید</option>
-                          <option value="male">آقا</option>
-                          <option value="female">خانم</option>
-                        </select>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">شماره تماس</label>
-                          <input 
-                            type="tel" 
-                            value={studentPhone}
-                            onChange={(e) => setStudentPhone(e.target.value)}
-                            placeholder="09123456789" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-center font-black text-xs tracking-widest focus:outline-none focus:border-indigo-500 transition-all"
-                            dir="ltr"
-                            required
-                          />
-                        </div>
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">رمز عبور</label>
-                          <input 
-                            type="password" 
-                            value={studentPassword}
-                            onChange={(e) => setStudentPassword(e.target.value)}
-                            placeholder="••••••••" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                            required
-                          />
-                        </div>
-                      </div>
-
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">ایمیل سازمانی / شخصی</label>
-                        <div className="flex gap-3">
-                          <input 
-                            type="email" 
-                            value={studentEmail}
-                            onChange={(e) => setStudentEmail(e.target.value)}
-                            placeholder="university@example.com" 
-                            className="flex-1 px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black text-left focus:outline-none focus:border-indigo-500 transition-all"
-                            dir="ltr"
-                            disabled={isOtpSent}
-                            required
-                          />
-                          <button 
+                        <div className="text-center pt-3 border-t border-slate-100 dark:border-slate-800">
+                          <button
                             type="button"
-                            onClick={handleSendOtp}
-                            disabled={sendingOtp || isOtpSent || !studentEmail}
-                            className="px-6 py-4 bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[10px] font-black rounded-2xl cursor-pointer whitespace-nowrap active:scale-95 transition-all disabled:opacity-50"
+                            onClick={() => {
+                              setIsRegisterMode(false);
+                              setOtpError(null);
+                              setRegisterSuccessMsg(null);
+                            }}
+                            className="text-xs text-slate-500 hover:text-emerald-600 font-bold cursor-pointer"
                           >
-                            {sendingOtp ? "ارسال..." : isOtpSent ? "ارسال شد" : "دریافت کد"}
+                            حساب دارید؟ ورود به پنل اساتید و مدیریت
                           </button>
                         </div>
-                      </div>
-
-                      {isOtpSent && (
-                        <div className="space-y-4 animate-in fade-in slide-in-from-top-4 duration-500">
-                          <div className="p-4 bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-100 dark:border-emerald-800 rounded-2xl text-[10px] font-bold text-emerald-800 dark:text-emerald-300 text-center">
-                            کد تایید ۴ رقمی ارسال گردید
-                            {simulatedOtpCode && (
-                              <div className="mt-2 font-mono bg-white dark:bg-slate-800 px-3 py-1 rounded-lg text-sm text-emerald-600 font-black tracking-widest">{simulatedOtpCode}</div>
-                            )}
+                      </form>
+                    ) : (
+                      <form onSubmit={handleLoginSubmit} className="space-y-5">
+                        <div className="text-center space-y-1">
+                          <div className="w-12 h-12 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl flex items-center justify-center mx-auto">
+                            <Key className="w-6 h-6" />
                           </div>
-                          <input 
-                            type="text" 
-                            value={studentOtpCode}
-                            onChange={(e) => setStudentOtpCode(e.target.value)}
-                            className="w-full px-5 py-4 bg-white dark:bg-slate-900 border-2 border-emerald-100 dark:border-emerald-800 rounded-2xl text-center font-black tracking-[1em] text-lg focus:outline-none focus:border-emerald-500 transition-all"
-                            maxLength={4}
-                            required
-                          />
-                        </div>
-                      )}
-
-                      {otpError && (
-                        <div className="p-4 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl font-black text-[10px] text-center">
-                          {otpError}
-                        </div>
-                      )}
-
-                      <button 
-                        type="submit"
-                        disabled={!isOtpSent}
-                        className="w-full py-5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-black rounded-[1.5rem] text-sm transition-all cursor-pointer shadow-xl shadow-emerald-600/20 active:scale-[0.98]"
-                      >
-                        ثبت درخواست عضویت هیئت علمی
-                      </button>
-
-                      <div className="text-center pt-4 border-t border-slate-50 dark:border-slate-800">
-                        <button 
-                          type="button" 
-                          onClick={() => { setIsRegisterMode(false); setOtpError(null); }}
-                          className="text-[11px] text-slate-400 hover:text-emerald-600 font-black transition-colors cursor-pointer"
-                        >
-                          حساب دارید؟ ورود به پنل مدیریت
-                        </button>
-                      </div>
-                    </form>
-                  ) : !showForgotForm ? (
-                    /* STANDARD LOGIN FORM */
-                    <form onSubmit={handleLoginSubmit} className="space-y-8">
-                      <div className="text-center space-y-2">
-                        <div className="w-14 h-14 bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
-                          <Key className="w-7 h-7" />
-                        </div>
-                        <h3 className="font-black text-lg text-slate-800 dark:text-white">پنل اساتید و مدیران</h3>
-                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">Faculty Access • System Administration</p>
-                      </div>
-
-                      <div className="space-y-6">
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">ایمیل سازمانی (RMO)</label>
-                          <input 
-                            type="email" 
-                            value={loginEmail}
-                            onChange={(e) => setLoginEmail(e.target.value)}
-                            placeholder="admin@dentalfy.ir" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black text-left focus:outline-none focus:border-indigo-500 transition-all"
-                            dir="ltr"
-                            required
-                          />
+                          <h3 className="font-black text-base text-slate-900 dark:text-white">پنل اساتید و مدیران</h3>
+                          <p className="text-xs text-slate-500">دسترسی نویسندگان، ویراستاران و مدیران</p>
                         </div>
 
-                        <div className="space-y-2">
-                          <label className="text-[11px] font-black text-slate-500 mr-2">رمز عبور مدیریتی</label>
-                          <input 
-                            type="password" 
-                            value={loginPassword}
-                            onChange={(e) => setLoginPassword(e.target.value)}
-                            placeholder="••••••••" 
-                            className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black focus:outline-none focus:border-indigo-500 transition-all"
-                            required
-                          />
+                        <div className="space-y-4">
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">ایمیل</label>
+                            <input
+                              type="email"
+                              value={loginEmail}
+                              onChange={(e) => setLoginEmail(e.target.value)}
+                              placeholder="admin@dentalfy.ir"
+                              className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-left focus:outline-none focus:border-teal-500"
+                              dir="ltr"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-bold text-slate-600 dark:text-slate-300">رمز عبور</label>
+                            <input
+                              type="password"
+                              value={loginPassword}
+                              onChange={(e) => setLoginPassword(e.target.value)}
+                              placeholder="••••••••"
+                              className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs focus:outline-none focus:border-teal-500"
+                              required
+                            />
+                          </div>
                         </div>
-                      </div>
 
-                      {loginError && (
-                        <div className="p-4 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl font-black text-[10px] text-center">
-                          {loginError}
-                        </div>
-                      )}
+                        {loginError && (
+                          <div className="p-3 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl font-bold text-xs text-center">
+                            {loginError}
+                          </div>
+                        )}
 
-                      <button 
-                        type="submit"
-                        className="w-full py-5 bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-black rounded-[1.5rem] text-sm transition-all cursor-pointer shadow-xl active:scale-[0.98]"
-                      >
-                        تأیید صلاحیت و ورود به سیستم
-                      </button>
-
-                      <div className="flex justify-between items-center text-[11px] font-black pt-4 border-t border-slate-50 dark:border-slate-800">
-                        <button 
-                          type="button" 
-                          onClick={() => { setIsStudentMode(false); setIsRegisterMode(true); setRegisterRole("author"); setLoginError(null); }}
-                          className="text-indigo-600 hover:text-indigo-700 transition-colors cursor-pointer"
-                        >
-                          ثبت نام استاد جدید
-                        </button>
-                        <button 
-                          type="button" 
-                          onClick={() => { setShowForgotForm(true); setLoginError(null); }}
-                          className="text-slate-400 hover:text-indigo-600 transition-colors cursor-pointer"
-                        >
-                          فراموشی رمز عبور؟
-                        </button>
-                      </div>
-                    </form>
-                  ) : (
-                    /* AUTHOR FORGOT PASSWORD RESET REQUEST FORM */
-                    <form onSubmit={handleForgotSubmit} className="space-y-8">
-                      <div className="text-center space-y-2">
-                        <div className="w-14 h-14 bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
-                          <Lock className="w-7 h-7" />
-                        </div>
-                        <h3 className="font-black text-lg text-slate-800 dark:text-white">بازیابی دسترسی</h3>
-                        <p className="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">Security Reset • Credentials Recovery</p>
-                      </div>
-
-                      <div className="space-y-2">
-                        <label className="text-[11px] font-black text-slate-500 mr-2">ایمیل ثبت‌نامی هیئت علمی</label>
-                        <input 
-                          type="email" 
-                          value={forgotPasswordEmail}
-                          onChange={(e) => setForgotPasswordEmail(e.target.value)}
-                          placeholder="example@dentalfy.local" 
-                          className="w-full px-5 py-4 bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700 rounded-2xl text-xs font-black text-left focus:outline-none focus:border-indigo-500 transition-all"
-                          dir="ltr"
-                          required
-                        />
-                      </div>
-
-                      {forgotMessage && (
-                        <div className="p-4 bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 rounded-2xl font-black text-[10px] text-center leading-relaxed">
-                          {forgotMessage}
-                        </div>
-                      )}
-
-                      {forgotError && (
-                        <div className="p-4 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl font-black text-[10px] text-center">
-                          {forgotError}
-                        </div>
-                      )}
-
-                      <div className="space-y-3">
-                        <button 
+                        <button
                           type="submit"
-                          className="w-full py-5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-[1.5rem] text-sm transition-all cursor-pointer shadow-xl shadow-indigo-600/20 active:scale-[0.98]"
+                          className="w-full py-3 bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-black rounded-xl text-xs sm:text-sm transition-colors cursor-pointer"
                         >
-                          ارسال درخواست بازیابی به مدیریت
+                          ورود به پنل مدیریت و نویسندگی
                         </button>
 
-                        <button 
-                          type="button" 
-                          onClick={() => { setShowForgotForm(false); setForgotError(null); setForgotMessage(null); }}
-                          className="w-full py-5 bg-slate-100 dark:bg-slate-700/50 text-slate-600 dark:text-slate-300 font-black rounded-[1.5rem] text-xs transition-all cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-95"
-                        >
-                          بازگشت به فرم ورود اساتید
-                        </button>
-                      </div>
-                    </form>
-                  )
+                        <div className="flex justify-between items-center text-xs font-bold pt-3 border-t border-slate-100 dark:border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsStudentMode(false);
+                              setIsRegisterMode(true);
+                              setRegisterRole("author");
+                              setLoginError(null);
+                            }}
+                            className="text-teal-600 hover:text-teal-700 cursor-pointer"
+                          >
+                            ثبت نام نویسنده جدید
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowForgotForm(true);
+                              setLoginError(null);
+                            }}
+                            className="text-slate-500 hover:text-teal-600 cursor-pointer"
+                          >
+                            فراموشی رمز عبور؟
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </>
                 )}
-
               </div>
             </div>
           )}
         </>
       )}
 
-      {/* Floatable AI assistant powered by Gemini */}
-      
-      {/* Dark Mode Toggle */}
-      <button 
-        onClick={() => setIsDarkMode(!isDarkMode)}
-        className="fixed bottom-6 left-24 w-12 h-12 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xl rounded-full flex items-center justify-center text-slate-600 dark:text-slate-300 z-50 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
-      >
-        {isDarkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-      </button>
-      <Chatbot />
-
+      {activeView !== "panel" && <Chatbot />}
     </div>
   );
 }

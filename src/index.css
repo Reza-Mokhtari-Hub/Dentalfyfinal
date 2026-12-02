@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
 
 @theme {
@@ -6,13 +6,41 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
-body {
-  font-family: var(--font-sans);
-  background-color: #f8fafc; /* slate-50 */
-  direction: rtl;
+@custom-variant dark (&:where(.dark, .dark *));
+
+html {
+  scroll-behavior: smooth;
 }
 
-/* Custom scrollbar styling for a premium aesthetic */
+body {
+  font-family: var(--font-sans);
+  background-color: #f8fafc;
+  color: #0f172a;
+  direction: rtl;
+  -webkit-font-smoothing: antialiased;
+}
+
+html.dark body {
+  background-color: #0b1120;
+  color: #f1f5f9;
+}
+
+/* Tabular figures for metrics, timestamps, quiz timers & scores */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Accessible keyboard focus states */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #0d9488;
+  outline-offset: 2px;
+}
+
+/* Custom subtle scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -27,27 +55,24 @@ body {
   border-radius: 4px;
 }
 
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
 }
 
-@keyframes pulse-slow {
-  0%, 100% { opacity: 1; }
-  50% { opacity: .4; }
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
-.animate-pulse-slow {
-  animation: pulse-slow 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+.hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
-@custom-variant dark (&:where(.dark, .dark *));
-
-html.dark body {
-  background-color: #0f172a; /* slate-900 */
-  color: #f1f5f9; /* slate-100 */
-}
-
-/* --- CLINICAL HTML RENDERER ENGINE & TYPOGRAPHY RESET --- */
+/* --- CLINICAL HTML RENDERER ENGINE --- */
 .html-render-content {
   font-family: var(--font-sans);
   direction: rtl;
@@ -60,7 +85,7 @@ html.dark body {
 .html-render-content h5,
 .html-render-content h6 {
   font-weight: 800;
-  line-height: 1.4;
+  line-height: 1.45;
   margin-top: 1.5rem;
   margin-bottom: 0.75rem;
   color: inherit;
@@ -68,31 +93,31 @@ html.dark body {
 
 .html-render-content h1 {
   font-size: 1.5rem;
-  border-right: 4px solid #0d9488;
-  padding-right: 0.75rem;
 }
 
 .html-render-content h2 {
   font-size: 1.25rem;
-  border-right: 4px solid #0d9488;
-  padding-right: 0.75rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid rgba(203, 213, 225, 0.5);
+}
+
+.dark .html-render-content h2 {
+  border-bottom-color: rgba(51, 65, 85, 0.7);
 }
 
 .html-render-content h3 {
   font-size: 1.1rem;
-  border-right: 3px solid #06b6d4;
-  padding-right: 0.5rem;
 }
 
 .html-render-content p {
   margin-top: 0.75rem;
   margin-bottom: 0.75rem;
-  line-height: 1.8;
+  line-height: 1.85;
 }
 
 .html-render-content a {
   color: #0d9488;
-  font-weight: 700;
+  font-weight: 600;
   text-decoration: underline;
   text-underline-offset: 4px;
 }
@@ -118,17 +143,16 @@ html.dark body {
 .html-render-content li {
   margin-top: 0.35rem;
   margin-bottom: 0.35rem;
-  line-height: 1.7;
+  line-height: 1.75;
 }
 
 .html-render-content blockquote {
-  border-right: 4px solid #0d9488;
-  background-color: rgba(13, 148, 136, 0.08);
-  padding: 1rem 1.25rem;
-  border-radius: 0.75rem;
+  border-right: 3px solid #0d9488;
+  background-color: rgba(13, 148, 136, 0.06);
+  padding: 0.9rem 1.2rem;
+  border-radius: 0.65rem;
   margin-top: 1.25rem;
   margin-bottom: 1.25rem;
-  font-style: italic;
 }
 
 .html-render-content table {
@@ -136,49 +160,54 @@ html.dark body {
   border-collapse: collapse;
   margin-top: 1.25rem;
   margin-bottom: 1.25rem;
-  font-size: 0.85rem;
+  font-size: 0.875rem;
   border-radius: 0.75rem;
   overflow: hidden;
+  border: 1px solid rgba(226, 232, 240, 0.9);
+}
+
+.dark .html-render-content table {
+  border-color: rgba(51, 65, 85, 0.9);
 }
 
 .html-render-content th {
   background-color: #0f766e;
   color: #ffffff;
-  font-weight: 800;
+  font-weight: 700;
   padding: 0.75rem 1rem;
   text-align: right;
-  border: 1px solid #115e59;
+  border-bottom: 1px solid #115e59;
 }
 
 .html-render-content td {
   padding: 0.65rem 1rem;
-  border: 1px solid rgba(226, 232, 240, 0.8);
+  border-bottom: 1px solid rgba(226, 232, 240, 0.75);
 }
 
 .dark .html-render-content td {
-  border-color: rgba(51, 65, 85, 0.8);
+  border-bottom-color: rgba(51, 65, 85, 0.75);
 }
 
 .html-render-content tr:nth-child(even) {
-  background-color: rgba(241, 245, 249, 0.5);
+  background-color: rgba(241, 245, 249, 0.55);
 }
 
 .dark .html-render-content tr:nth-child(even) {
-  background-color: rgba(30, 41, 59, 0.4);
+  background-color: rgba(30, 41, 59, 0.45);
 }
 
 .html-render-content img,
 .html-render-content iframe,
 .html-render-content video {
   max-width: 100%;
-  border-radius: 1rem;
+  border-radius: 0.85rem;
   margin-top: 1rem;
   margin-bottom: 1rem;
 }
 
 .html-render-content details {
   border: 1px solid rgba(203, 213, 225, 0.8);
-  border-radius: 0.85rem;
+  border-radius: 0.75rem;
   padding: 0.75rem 1rem;
   margin-top: 0.85rem;
   margin-bottom: 0.85rem;
@@ -191,9 +220,8 @@ html.dark body {
 }
 
 .html-render-content summary {
-  font-weight: 800;
+  font-weight: 700;
   cursor: pointer;
-  outline: none;
   color: #0f766e;
 }
 
@@ -203,7 +231,7 @@ html.dark body {
 
 .html-render-content code {
   font-family: var(--font-mono);
-  background-color: rgba(15, 23, 42, 0.08);
+  background-color: rgba(15, 23, 42, 0.07);
   color: #0f766e;
   padding: 0.15rem 0.4rem;
   border-radius: 0.35rem;
@@ -212,21 +240,22 @@ html.dark body {
 
 .dark .html-render-content code {
   background-color: rgba(15, 23, 42, 0.6);
-  color: #34d399;
+  color: #5eead4;
 }
 
 .html-render-content pre {
   font-family: var(--font-mono);
   background-color: #0f172a;
-  color: #34d399;
-  padding: 1rem;
-  border-radius: 0.85rem;
+  color: #e2e8f0;
+  padding: 1rem 1.25rem;
+  border-radius: 0.75rem;
   overflow-x: auto;
   direction: ltr;
   text-align: left;
   margin-top: 1rem;
   margin-bottom: 1rem;
-  font-size: 0.8rem;
+  font-size: 0.82rem;
+  border: 1px solid #1e293b;
 }
 
 .html-render-content mark {
